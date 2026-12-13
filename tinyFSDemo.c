@@ -15,14 +15,14 @@ void checkResult(int result)
 
 int main(void)
 {
-    printf("Creating TinyFS disk...\n");
+    printf("Creating TinyFS disk\n");
     checkResult(tfs_mkfs(DEFAULT_DISK_NAME, DEFAULT_DISK_SIZE));
 
-    printf("Mounting disk...\n");
+    printf("Mounting disk\n");
     checkResult(tfs_mount(DEFAULT_DISK_NAME));
 
     // create three files
-    printf("\nCreating three files...\n");
+    printf("\nCreating three files\n");
 
     fileDescriptor fd1 = tfs_openFile("file1");
     checkResult(fd1);
@@ -34,8 +34,8 @@ int main(void)
     checkResult(fd3);
 
     // write data to the files
-    char data1[] = "Hello from file1!";
-    char data2[] = "Hello from file2!";
+    char data1[] = "YOOOO from file1!";
+    char data2[] = "YOOO from file2!";
 
     // create data that spans multiple file extents
     char data3[600];
@@ -44,7 +44,7 @@ int main(void)
         data3[i] = 'A' + (i % 26);
     }
 
-    printf("\nWriting data to the files...\n");
+    printf("\nWriting data to the files\n");
 
     checkResult(tfs_writeFile(fd1, data1, strlen(data1)));
     checkResult(tfs_writeFile(fd2, data2, strlen(data2)));
@@ -67,7 +67,7 @@ int main(void)
     printf("\n");
 
     // test seeking within a file
-    printf("\nSeeking to position 6 in file1...\n");
+    printf("\nSeeking to position 6 in file1\n");
 
     checkResult(tfs_seek(fd1, 6));
     checkResult(tfs_readByte(fd1, &byte));
@@ -75,7 +75,7 @@ int main(void)
     printf("Byte at position 6: %c\n", byte);
 
     // test reading across multiple extents
-    printf("\nTesting file3 across multiple extents...\n");
+    printf("\nTesting file3 across multiple extents\n");
 
     checkResult(tfs_seek(fd3, 0));
 
@@ -83,23 +83,23 @@ int main(void)
         checkResult(tfs_readByte(fd3, &byte));
 
         if (byte != data3[i]) {
-            printf("Error: File content does not match.\n");
+            printf("Error: File content does not match\n");
             return EXIT_FAILURE;
         }
     }
 
-    printf("All 600 bytes match the original data.\n");
+    printf("All 600 bytes match the original data\n");
 
     // test reading at the end of a file
     if (tfs_readByte(fd3, &byte) >= 0) {
-        printf("Error: Read past the end of the file.\n");
+        printf("Error: Read past the end of the file\n");
         return EXIT_FAILURE;
     }
 
-    printf("End of file correctly detected.\n");
+    printf("End of file correctly detected\n");
 
     // close and reopen file1
-    printf("\nClosing and reopening file1...\n");
+    printf("\nClosing and reopening file1\n");
 
     checkResult(tfs_closeFile(fd1));
 
@@ -110,7 +110,7 @@ int main(void)
     printf("First byte after reopening: %c\n", byte);
 
     // rename file1
-    printf("\nRenaming file1 to renamed1...\n");
+    printf("\nRenaming file1 to renamed1\n");
 
     checkResult(tfs_rename(fd1, "renamed1"));
 
@@ -122,7 +122,7 @@ int main(void)
     checkResult(tfs_displayFragments());
 
     // delete file2 to create fragmentation
-    printf("\nDeleting file2...\n");
+    printf("\nDeleting file2\n");
     checkResult(tfs_deleteFile(fd2));
 
     printf("Updated directory:\n");
@@ -132,14 +132,14 @@ int main(void)
     checkResult(tfs_displayFragments());
 
     // defragment the disk
-    printf("\nDefragmenting disk...\n");
+    printf("\nDefragmenting disk\n");
     checkResult(tfs_defrag());
 
     printf("Fragmentation after defragmentation:\n");
     checkResult(tfs_displayFragments());
 
     // verify that defragmentation preserved file3
-    printf("\nVerifying file3 after defragmentation...\n");
+    printf("\nVerifying file3 after defragmentation\n");
 
     checkResult(tfs_seek(fd3, 0));
 
@@ -155,7 +155,7 @@ int main(void)
     printf("All 600 bytes are still correct.\n");
 
     // test overwriting an existing file
-    printf("\nOverwriting renamed1...\n");
+    printf("\nOverwriting renamed1\n");
 
     char newData[] = "New content!";
 
@@ -178,17 +178,17 @@ int main(void)
     printf("File successfully overwritten.\n");
 
     // close the remaining files
-    printf("\nClosing remaining files...\n");
+    printf("\nClosing remaining files\n");
 
     checkResult(tfs_closeFile(fd1));
     checkResult(tfs_closeFile(fd3));
 
     // unmount the file system
-    printf("\nUnmounting disk...\n");
+    printf("\nUnmounting disk\n");
     checkResult(tfs_unmount());
 
     // remount to verify persistence
-    printf("\nRemounting disk...\n");
+    printf("\nRemounting disk\n");
     checkResult(tfs_mount(DEFAULT_DISK_NAME));
 
     printf("Files remaining on disk:\n");
@@ -202,17 +202,17 @@ int main(void)
         checkResult(tfs_readByte(fd3, &byte));
 
         if (byte != data3[i]) {
-            printf("Error: File data was not preserved.\n");
+            printf("Error: File data was not preserved\n");
             return EXIT_FAILURE;
         }
     }
 
-    printf("File data successfully preserved after remounting.\n");
+    printf("File data successfully preserved after remounting\n");
 
     checkResult(tfs_closeFile(fd3));
     checkResult(tfs_unmount());
 
-    printf("\nAll demo tests completed successfully.\n");
+    printf("\nAll demo tests completed successfully\n");
 
     return 0;
 }
