@@ -4,6 +4,8 @@
 #include "libDisk.h"
 #include "tinyFS.h"
 #include "tinyFS_errno.h"
+#include <sys/stat.h>
+#include <ctype.h>
 
 // as defined in the instructions
 #define SUPERBLOCK 1
@@ -42,8 +44,8 @@ int tfs_mkfs(char *filename, int nBytes)
     }
 
 
-    disk_size = nBytes;
     numBlocks = nBytes / BLOCKSIZE;
+    disk_size = numBlocks * BLOCKSIZE;
 
 
     // now we actually create the disk and store the file descriptor
@@ -100,12 +102,12 @@ int tfs_mkfs(char *filename, int nBytes)
 }
 
 int tfs_mount(char *diskname){
-    
+
     if (mounted == 1){
         printf("Error: Filesystem is already mounted.\n");
         return TFS_ERR_ALREADY_MOUNTED;
     }
-  
+
     int disk_f = openDisk(diskname, 0);
 
     if (disk_f < 0) {
@@ -113,25 +115,40 @@ int tfs_mount(char *diskname){
         return TFS_ERR_DISK_IO;
     }
 
-    char buffer[BLOCKSIZE];
+    unsigned char buffer[BLOCKSIZE];
 
-    if (readBlock(disk_f, 0, buffer)< 0){
-	closeDisk(disk_f);
-    printf("Error reading superblock from disk: %s\n", diskname);
-	return TFS_ERR_DISK_IO;
+    if (readBlock(disk_f, 0, buffer) < 0){
+        closeDisk(disk_f);
+        printf("Error reading superblock from disk: %s\n", diskname);
+        return TFS_ERR_DISK_IO;
     }
 
     if (buffer[1] != MAGIC_NUMBER){
-	closeDisk(disk_f);
+        closeDisk(disk_f);
         printf("Error: Invalid magic number in superblock.\n");
         return TFS_ERR_INVALID_ARG;
     }
+
     if (buffer[0] != SUPERBLOCK){
-    closeDisk(disk_f);
+        closeDisk(disk_f);
         printf("Error: Invalid superblock format.\n");
         return TFS_ERR_INVALID_ARG;
     }
 
+    struct stat diskInfo;
+
+    if (fstat(disk_f, &diskInfo) < 0) {
+        closeDisk(disk_f);
+        return TFS_ERR_DISK_IO;
+    }
+
+    if (diskInfo.st_size % BLOCKSIZE != 0 ||
+        diskInfo.st_size / BLOCKSIZE > 256) {
+        closeDisk(disk_f);
+        return TFS_ERR_INVALID_ARG;
+    }
+
+    disk_size = diskInfo.st_size;
     mounted = 1;
     mounted_disk = disk_f;
     return 0;
@@ -140,15 +157,18 @@ int tfs_mount(char *diskname){
 int tfs_unmount(void){
     if (mounted == 0){
         printf("Error: Filesystem is not mounted.\n");   
-	    return TFS_ERR_NOT_MOUNTED;
+        return TFS_ERR_NOT_MOUNTED;
     }
+
     if (closeDisk(mounted_disk) < 0){
-	    printf("Error closing disk: %s\n", diskname);
-	    return TFS_ERR_DISK_IO;
+        printf("Error closing disk.\n");
+        return TFS_ERR_DISK_IO;
     }
 
     free(RT);
     RT = NULL;
+    tableSize = 0;
+    disk_size = 0;
     mounted_disk = -1;
     mounted = 0;
 
@@ -157,126 +177,148 @@ int tfs_unmount(void){
 
 
 fileDescriptor tfs_openFile(char *name){
-	
-	if (mounted == 0){
-		printf("Error: Filesystem is not mounted.\n");
-		return TFS_ERR_NOT_MOUNTED;
-	}
 
-	if (name == NULL){
-		printf("Error: Invalid filename.\n");
-		return TFS_ERR_INVALID_ARG;
-	}
+    if (mounted == 0){
+        printf("Error: Filesystem is not mounted.\n");
+        return TFS_ERR_NOT_MOUNTED;
+    }
+
+    if (name == NULL){
+        printf("Error: Invalid filename.\n");
+        return TFS_ERR_INVALID_ARG;
+    }
+
     size_t nameLen = strlen(name);
 
-if (nameLen == 0 || nameLen > 10) {
-    printf("Error: Invalid filename length.\n");
-    return TFS_ERR_INVALID_NAME; // empty name or longer than 10 characters
-}
+    if (nameLen == 0 || nameLen > 10) {
+        printf("Error: Invalid filename length.\n");
+        return TFS_ERR_INVALID_NAME;
+    }
 
-	unsigned char buffer[BLOCKSIZE];
+    for (int i = 0; i < nameLen; i++) {
+        if (!isalnum((unsigned char)name[i])) {
+            return TFS_ERR_INVALID_NAME;
+        }
+    }
 
-	if (readBlock(mounted_disk, 0,  buffer) < 0){
-		printf("Error: Failed to read superblock.\n");
-		return TFS_ERR_DISK_IO;
-	}
+    unsigned char buffer[BLOCKSIZE];
 
-	int root_inode = buffer[2];
+    if (readBlock(mounted_disk, 0, buffer) < 0){
+        printf("Error: Failed to read superblock.\n");
+        return TFS_ERR_DISK_IO;
+    }
 
-	int current_inode = root_inode;
-	int inodeNum = -1;
+    int root_inode = buffer[4];
+    int current_inode = root_inode;
+    int inodeNum = -1;
 
+    // search for an existing file
+    while (current_inode != 0){
+        unsigned char inode_buffer[BLOCKSIZE];
 
-	while (current_inode != 0){
-	unsigned char inode_buffer[BLOCKSIZE];
-
-	if (readBlock(mounted_disk, current_inode, inode_buffer) < 0){
-                printf("Error: Failed to read inode block.\n");
-                return TFS_ERR_DISK_IO;
+        if (readBlock(mounted_disk, current_inode, inode_buffer) < 0){
+            printf("Error: Failed to read inode block.\n");
+            return TFS_ERR_DISK_IO;
         }
 
-	int len = inode_buffer[4];
-	
-	if (strlen(name) == len && memcmp(&inode_buffer[5],name, len)== 0){
-		inodeNum = current_inode;
-		break;
-	}
-    current_inode = inode_buffer[2];
+        int len = inode_buffer[4];
 
-	}
-	if (inodeNum != -1){
-		for (int i = 0; i < tableSize; i++) {
- 		   if (RT[i].inUse == 0) {
-        		RT[i].inUse = 1;
-        		RT[i].inode = inodeNum;
-        		RT[i].filePointer = 0;
-       			 return i;
-    			}
-		}
-		ResourceTableEntry *temp = realloc(RT, (tableSize + 1) * sizeof(ResourceTableEntry));
+        if (nameLen == len && memcmp(&inode_buffer[5], name, len) == 0){
+            inodeNum = current_inode;
+            break;
+        }
 
-		if (temp == NULL) {
-    			printf("Error: Failed to allocate memory for resource table.\n");
-    			return TFS_ERR_NO_SPACE;
-			}
-
-		RT = temp;
-
-		RT[tableSize].inUse = 1;
-		RT[tableSize].inode = inodeNum;
-		RT[tableSize].filePointer = 0;
-		tableSize++;
-
-		return tableSize - 1;
-	}else{
-			
-		int freeBlock = buffer[2];
-
-		unsigned char free_buffer[BLOCKSIZE];
-		
-		if (readBlock(mounted_disk, FREE_BLOCK, free_buffer) < 0){
-                        printf("Error: Failed to read free block.\n");
-                        return TFS_ERR_DISK_IO;
-                }
-        
-		
-	    int len = free_buffer[2];
-	
-	    if (strlen(name) == len && memcmp(&free_buffer[3],name, len)== 0){
-		    inodeNum = current_inode;
-            for (int i = 0; i < tableSize; i++) {
- 		        if (RT[i].inUse == 0) {
-        		    RT[i].inUse = 1;
-        		    RT[i].inode = inodeNum;
-        		    RT[i].filePointer = 0;
-       			    return i;
-    			}
-            }
-    
-		}
-		ResourceTableEntry *temp = realloc(RT, (tableSize + 1) * sizeof(ResourceTableEntry));
-
-		if (temp == NULL) {
-    			printf("Error: Failed to allocate memory for resource table.\n");
-    			return TFS_ERR_NO_SPACE;
-			}
-
-		RT = temp;
-
-		RT[tableSize].inUse = 1;
-		RT[tableSize].inode = inodeNum;
-		RT[tableSize].filePointer = 0;
-	
-		tableSize++;
-
-		return tableSize - 1;
+        current_inode = inode_buffer[2];
     }
-    
-    
+
+    // find an available resource table entry
+    int FD = -1;
+
+    for (int i = 0; i < tableSize; i++) {
+        if (RT[i].inUse == 0) {
+            FD = i;
+            break;
+        }
+    }
+
+    // expand the resource table if necessary
+    if (FD == -1) {
+        ResourceTableEntry *temp = realloc(RT,
+            (tableSize + 1) * sizeof(ResourceTableEntry));
+
+        if (temp == NULL) {
+            printf("Error: Failed to allocate memory for resource table.\n");
+            return TFS_ERR_NO_SPACE;
+        }
+
+        RT = temp;
+        FD = tableSize;
+        RT[FD].inUse = 0;
+        tableSize++;
+    }
+
+    // create a new file if it does not already exist
+    if (inodeNum == -1) {
+
+        int freeBlock = buffer[2];
+
+        if (freeBlock == 0) {
+            printf("Error: No free blocks available.\n");
+            return TFS_ERR_DISK_FULL;
+        }
+
+        unsigned char free_buffer[BLOCKSIZE];
+
+        if (readBlock(mounted_disk, freeBlock, free_buffer) < 0){
+            printf("Error: Failed to read free block.\n");
+            return TFS_ERR_DISK_IO;
+        }
+
+        // update the free block linked list
+        buffer[2] = free_buffer[2];
+
+        // initialize the new inode
+        memset(free_buffer, 0, BLOCKSIZE);
+
+        free_buffer[0] = INODE;
+        free_buffer[1] = MAGIC_NUMBER;
+        free_buffer[2] = root_inode;
+        free_buffer[4] = nameLen;
+
+        memcpy(&free_buffer[5], name, nameLen);
+
+        // update the first inode in the superblock
+        buffer[4] = freeBlock;
+
+        if (writeBlock(mounted_disk, freeBlock, free_buffer) < 0) {
+            printf("Error: Failed to write inode block.\n");
+            return TFS_ERR_DISK_IO;
+        }
+
+        if (writeBlock(mounted_disk, 0, buffer) < 0) {
+            printf("Error: Failed to write superblock.\n");
+            return TFS_ERR_DISK_IO;
+        }
+
+        inodeNum = freeBlock;
+    }
+
+    // initialize the resource table entry
+    RT[FD].inUse = 1;
+    RT[FD].inode = inodeNum;
+    RT[FD].filePointer = 0;
+
+    return FD;
 }
 
 int tfs_closeFile(fileDescriptor FD){
-    if (RT == NULL ||FD < 0 || FD >= tableSize || RT[FD].inUse == 0) {
+
+    if (mounted == 0) {
+        printf("Error: Filesystem is not mounted.\n");
+        return TFS_ERR_NOT_MOUNTED;
+    }
+
+    if (RT == NULL || FD < 0 || FD >= tableSize || RT[FD].inUse == 0) {
         printf("Error: Invalid file descriptor.\n");
         return TFS_ERR_BAD_FD;
     }
@@ -288,38 +330,94 @@ int tfs_closeFile(fileDescriptor FD){
     return 0;
 }
 
-int tfs_writeFile(fileDescriptor FD,char *buffer, int size){
-    if (FD < 0 || FD >= tableSize || RT[FD].inUse == 0 || buffer == NULL || mounted == 0) {
-        printf("Error: Invalid file descriptor or buffer.\n");
+int tfs_writeFile(fileDescriptor FD, char *buffer, int size){
+
+    if (mounted == 0) {
+        return TFS_ERR_NOT_MOUNTED;
+    }
+
+    if (RT == NULL || FD < 0 || FD >= tableSize || RT[FD].inUse == 0) {
+        printf("Error: Invalid file descriptor.\n");
         return TFS_ERR_BAD_FD;
     }
 
+    if (size < 0 || (buffer == NULL && size > 0)) {
+        return TFS_ERR_INVALID_ARG;
+    }
+
     unsigned char superblock[BLOCKSIZE];
+
     if (readBlock(mounted_disk, 0, superblock) < 0) {
         printf("Error: Failed to read superblock.\n");
         return TFS_ERR_DISK_IO;
     }
 
     int inodeNum = RT[FD].inode;
-    
-   unsigned char inode_buffer[BLOCKSIZE];
+
+    unsigned char inode_buffer[BLOCKSIZE];
+
     if (readBlock(mounted_disk, inodeNum, inode_buffer) < 0) {
         printf("Error: Failed to read inode block.\n");
         return TFS_ERR_DISK_IO;
     }
-    int currentExtent = inode_buffer[2];
 
+    int currentExtent = inode_buffer[INODE_FIRST_EXTENT_BYTE];
 
-    while (currExtent != 0) {
+    // determine how many blocks are needed
+    int blocksNeeded = size / (BLOCKSIZE - 4);
+
+    if (size % (BLOCKSIZE - 4) != 0) {
+        blocksNeeded++;
+    }
+
+    // count the available free blocks
+    int availableBlocks = 0;
+    int currentBlock = superblock[2];
+
+    while (currentBlock != 0) {
+        unsigned char block[BLOCKSIZE];
+
+        if (readBlock(mounted_disk, currentBlock, block) < 0) {
+            return TFS_ERR_DISK_IO;
+        }
+
+        availableBlocks++;
+        currentBlock = block[2];
+    }
+
+    // count the existing extents that will become free
+    currentBlock = currentExtent;
+
+    while (currentBlock != 0) {
+        unsigned char block[BLOCKSIZE];
+
+        if (readBlock(mounted_disk, currentBlock, block) < 0) {
+            return TFS_ERR_DISK_IO;
+        }
+
+        availableBlocks++;
+        currentBlock = block[2];
+    }
+
+    if (blocksNeeded > availableBlocks) {
+        printf("Error: Out of free blocks on disk.\n");
+        return TFS_ERR_DISK_FULL;
+    }
+
+    // free all of the previous file extents
+    while (currentExtent != 0) {
         unsigned char block[BLOCKSIZE];
 
         if (readBlock(mounted_disk, currentExtent, block) < 0) {
             printf("Error: Failed to read file extent.\n");
             return TFS_ERR_DISK_IO;
         }
+
         int nextExtent = block[2];
+
         memset(block, 0, BLOCKSIZE);
-        block[0] = FREE_BLOCK;  
+
+        block[0] = FREE_BLOCK;
         block[1] = MAGIC_NUMBER;
         block[2] = superblock[2];
 
@@ -327,32 +425,25 @@ int tfs_writeFile(fileDescriptor FD,char *buffer, int size){
             printf("Error: Failed to write block.\n");
             return TFS_ERR_DISK_IO;
         }
+
         superblock[2] = currentExtent;
-        currExtent =  nextExtent;
-    }
-    inodeBuf[2] = 0;
-
-    int zeroSize = 0;
-
-    memcpy(&inodeBuf[INODE_SIZE_OFFSET], &zeroSize, sizeof(int));
-
-    if (writeBlock(mounted_disk, inodeNum, inodeBuf) < 0) {
-        printf("Error: Failed to write inode block.\n");
-        return TFS_ERR_DISK_IO;
+        currentExtent = nextExtent;
     }
 
+    inode_buffer[INODE_FIRST_EXTENT_BYTE] = 0;
 
     int firstExtent = 0;
     int prevExtent = -1;
 
-
     unsigned char prevBuf[BLOCKSIZE];
     int bytesWritten = 0;
 
+    // allocate new file extents
     while (bytesWritten < size) {
-        int currExtent = (unsigned char)superblock[2];
+
+        int currExtent = superblock[2];
+
         if (currExtent == 0) {
-            // Out of free blocks on disk
             printf("Error: Out of free blocks on disk.\n");
             return TFS_ERR_DISK_FULL;
         }
@@ -360,16 +451,17 @@ int tfs_writeFile(fileDescriptor FD,char *buffer, int size){
         unsigned char currBuf[BLOCKSIZE];
 
         if (readBlock(mounted_disk, currExtent, currBuf) < 0) {
-            printf("Error: Failed to read file extent.\n");
+            printf("Error: Failed to read free block.\n");
             return TFS_ERR_DISK_IO;
         }
+
         superblock[2] = currBuf[2];
 
         memset(currBuf, 0, BLOCKSIZE);
 
         currBuf[0] = FILE_EXTENT;
         currBuf[1] = MAGIC_NUMBER;
-        currBuf[2] = 0; 
+        currBuf[2] = 0;
         currBuf[3] = 0;
 
         int chunk = size - bytesWritten;
@@ -379,8 +471,8 @@ int tfs_writeFile(fileDescriptor FD,char *buffer, int size){
         }
 
         memcpy(&currBuf[4], buffer + bytesWritten, chunk);
-        
-        if( writeBlock(mounted_disk, currExtent, currBuf)< 0){
+
+        if (writeBlock(mounted_disk, currExtent, currBuf) < 0) {
             printf("Error: Failed to write block.\n");
             return TFS_ERR_DISK_IO;
         }
@@ -389,31 +481,30 @@ int tfs_writeFile(fileDescriptor FD,char *buffer, int size){
             firstExtent = currExtent;
         } else {
             prevBuf[2] = currExtent;
+
             if (writeBlock(mounted_disk, prevExtent, prevBuf) < 0) {
                 printf("Error: Failed to write block.\n");
                 return TFS_ERR_DISK_IO;
             }
         }
+
         prevExtent = currExtent;
         memcpy(prevBuf, currBuf, BLOCKSIZE);
 
         bytesWritten += chunk;
-    
     }
 
-    unsigned char inodeBuf[BLOCKSIZE];
-    if (readBlock(mounted_disk, inodeNum, inodeBuf) < 0) {
-        printf("Error: Failed to read inode block.\n");
-        return TFS_ERR_DISK_IO;
-    }
+    // update the inode with the new file information
+    inode_buffer[INODE_FIRST_EXTENT_BYTE] = firstExtent;
 
-    inodeBuf[INODE_FIRST_EXTENT_BYTE] = firstExtent;
-    memcpy(&inodeBuf[INODE_SIZE_OFFSET], &size, sizeof(int));
-    if (writeBlock(mounted_disk, inodeNum, inodeBuf) < 0) {
+    memcpy(&inode_buffer[INODE_SIZE_OFFSET], &size, sizeof(int));
+
+    if (writeBlock(mounted_disk, inodeNum, inode_buffer) < 0) {
         printf("Error: Failed to write inode block.\n");
         return TFS_ERR_DISK_IO;
     }
 
+    // update the free block linked list on disk
     if (writeBlock(mounted_disk, 0, superblock) < 0) {
         printf("Error: Failed to write superblock.\n");
         return TFS_ERR_DISK_IO;
@@ -422,20 +513,21 @@ int tfs_writeFile(fileDescriptor FD,char *buffer, int size){
     RT[FD].filePointer = 0;
 
     return 0;
-     
 }
 
-
-
 int tfs_deleteFile(fileDescriptor FD){
-    if (FD < 0 || FD >= tableSize || RT[FD].inUse == 0) {
+
+    if (mounted == 0) {
+        return TFS_ERR_NOT_MOUNTED;
+    }
+
+    if (RT == NULL || FD < 0 || FD >= tableSize || RT[FD].inUse == 0) {
         printf("Error: Invalid file descriptor.\n");
         return TFS_ERR_BAD_FD;
     }
 
     unsigned char superblock[BLOCKSIZE];
     unsigned char inode_buffer[BLOCKSIZE];
-
 
     if (readBlock(mounted_disk, 0, superblock) < 0) {
         printf("Error: Failed to read superblock.\n");
@@ -449,8 +541,42 @@ int tfs_deleteFile(fileDescriptor FD){
         return TFS_ERR_DISK_IO;
     }
 
-    int currentBlock = inode_buffer[2];
+    // remove the inode from the inode linked list
+    if (superblock[4] == inodeNum) {
+        superblock[4] = inode_buffer[2];
+    } else {
+        int currentInode = superblock[4];
+        int found = 0;
 
+        while (currentInode != 0) {
+            unsigned char block[BLOCKSIZE];
+
+            if (readBlock(mounted_disk, currentInode, block) < 0) {
+                return TFS_ERR_DISK_IO;
+            }
+
+            if (block[2] == inodeNum) {
+                block[2] = inode_buffer[2];
+
+                if (writeBlock(mounted_disk, currentInode, block) < 0) {
+                    return TFS_ERR_DISK_IO;
+                }
+
+                found = 1;
+                break;
+            }
+
+            currentInode = block[2];
+        }
+
+        if (found == 0) {
+            return TFS_ERR_DISK_IO;
+        }
+    }
+
+    int currentBlock = inode_buffer[INODE_FIRST_EXTENT_BYTE];
+
+    // free all file extents
     while (currentBlock != 0) {
         unsigned char block[BLOCKSIZE];
 
@@ -458,9 +584,12 @@ int tfs_deleteFile(fileDescriptor FD){
             printf("Error: Failed to read file extent.\n");
             return TFS_ERR_DISK_IO;
         }
+
         int nextBlock = block[2];
+
         memset(block, 0, BLOCKSIZE);
-        block[0] = FREE_BLOCK;  
+
+        block[0] = FREE_BLOCK;
         block[1] = MAGIC_NUMBER;
         block[2] = superblock[2];
 
@@ -468,33 +597,54 @@ int tfs_deleteFile(fileDescriptor FD){
             printf("Error: Failed to write block.\n");
             return TFS_ERR_DISK_IO;
         }
+
         superblock[2] = currentBlock;
-        currentBlock =  nextBlock;
+        currentBlock = nextBlock;
     }
 
+    // convert the inode itself into a free block
     memset(inode_buffer, 0, BLOCKSIZE);
+
     inode_buffer[0] = FREE_BLOCK;
     inode_buffer[1] = MAGIC_NUMBER;
     inode_buffer[2] = superblock[2];
-
 
     if (writeBlock(mounted_disk, inodeNum, inode_buffer) < 0) {
         printf("Error: Failed to write inode block.\n");
         return TFS_ERR_DISK_IO;
     }
 
-    RT[FD].inUse = 0;
-    RT[FD].inode = -1;
-    RT[FD].filePointer = 0;
+    superblock[2] = inodeNum;
+
+    // update the superblock on disk
+    if (writeBlock(mounted_disk, 0, superblock) < 0) {
+        printf("Error: Failed to write superblock.\n");
+        return TFS_ERR_DISK_IO;
+    }
+
+    // invalidate all resource table entries for this file
+    for (int i = 0; i < tableSize; i++) {
+        if (RT[i].inUse == 1 && RT[i].inode == inodeNum) {
+            RT[i].inUse = 0;
+            RT[i].inode = -1;
+            RT[i].filePointer = 0;
+        }
+    }
 
     return 0;
 }
 
 int tfs_readByte(fileDescriptor FD, char *buffer){
-     if ( FD < 0 || FD >= tableSize || RT[FD].inUse == 0 || buffer == NULL || mounted == 0) {
+
+    if (mounted == 0) {
+        return TFS_ERR_NOT_MOUNTED;
+    }
+
+    if (RT == NULL || FD < 0 || FD >= tableSize || RT[FD].inUse == 0 || buffer == NULL) {
         printf("Error: Invalid parameters for readByte.\n");
         return TFS_ERR_INVALID_PARAMS;
     }
+
     int FP = RT[FD].filePointer;
 
     int inodeBlockNum = RT[FD].inode;
@@ -511,25 +661,54 @@ int tfs_readByte(fileDescriptor FD, char *buffer){
     if (FP < 0 || FP >= fileSize) {
         return -1;
     }
-    char block[BLOCKSIZE];
 
-    if (readBlock(mounted_disk, &inodeBuf[INODE_FIRST_EXTENT_BYTE], block) < 0) {
+    int currentExtent = inodeBuf[INODE_FIRST_EXTENT_BYTE];
+
+    int blocksToSkip = FP / (BLOCKSIZE - 4);
+    int byteOffset = FP % (BLOCKSIZE - 4);
+
+    unsigned char block[BLOCKSIZE];
+
+    // traverse the linked list to reach the correct extent
+    for (int i = 0; i < blocksToSkip; i++) {
+        if (currentExtent == 0) {
+            return TFS_ERR_DISK_IO;
+        }
+
+        if (readBlock(mounted_disk, currentExtent, block) < 0) {
+            printf("Error: Failed to read file extent.\n");
+            return TFS_ERR_DISK_IO;
+        }
+
+        currentExtent = block[2];
+    }
+
+    if (currentExtent == 0) {
+        return TFS_ERR_DISK_IO;
+    }
+
+    if (readBlock(mounted_disk, currentExtent, block) < 0) {
         printf("Error: Failed to read file extent.\n");
         return TFS_ERR_DISK_IO;
     }
 
-    *buffer = block[FP];
+    *buffer = block[byteOffset + 4];
     RT[FD].filePointer++;
+
     return 0;
 }
 
-
 int tfs_seek(fileDescriptor FD, int offset){
 
-    if (FD < 0 || FD >= tableSize || RT[FD].inUse == 0 || mounted == 0) {
+    if (mounted == 0) {
+        return TFS_ERR_NOT_MOUNTED;
+    }
+
+    if (RT == NULL || FD < 0 || FD >= tableSize || RT[FD].inUse == 0) {
         printf("Error: Invalid file descriptor.\n");
         return TFS_ERR_BAD_FD;
     }
+
     int inodeBlockNum = RT[FD].inode;
     unsigned char inodeBuf[BLOCKSIZE];
 
@@ -541,135 +720,202 @@ int tfs_seek(fileDescriptor FD, int offset){
     int fileSize = 0;
     memcpy(&fileSize, &inodeBuf[INODE_SIZE_OFFSET], sizeof(int));
 
-    if (offset < 0 || offset >= fileSize) {
+    if (offset < 0 || offset > fileSize) {
         printf("Error: Invalid offset.\n");
         return TFS_ERR_INVALID_PARAMS;
     }
 
     RT[FD].filePointer = offset;
+
     return 0;
 }
 
-void tfs_displayFragments(){
+int tfs_displayFragments(){
 
     if (mounted == 0) {
         printf("Error: Filesystem is not mounted.\n");
         return TFS_ERR_NOT_MOUNTED;
     }
-    
+
+    int numBlocks = disk_size / BLOCKSIZE;
     unsigned char block[BLOCKSIZE];
 
-    if (readBlock(mounted_disk, 0, block) < 0) {
-        printf("Error: Failed to read superblock.\n");
-        return TFS_ERR_DISK_IO;
-    }
-
-    int currentBlock = block[2];
-
-    int *list = NULL;
-    int count = 0;
-
-    while (currentBlock != 0) {
-
-        unsigned char block[BLOCKSIZE];
-        
-        if (readBlock(mounted_disk, currentBlock, block) < 0) {
-            free(list);
-            printf("Error: Failed to read block.\n");
-            return TFS_ERR_DISK_IO;
-        }
-
-        int nextBlock = block[2];
-
-        int entry = (currBuf[0] == FREE_BLOCK) ? 0 : 1;
-        
-        
-        int *temp = realloc(list, (count + 1) * sizeof(int));
-        if (temp == NULL) {
-            free(list);
-            printf("Error: Failed to allocate memory for fragmentation list.\n");
-            return TFS_ERR_DISK_IO;
-        }   
-        list = temp;
-        list[count++] = entry;
-
-        currentBlock = nextBlock;
-    }
     printf("Fragmentation List: ");
-    for (int i = 0; i < count; i++) {
-        printf("%d ", list[i]);
-    }
-    printf("\n");
-    free(list);
-}
 
-void tfs_defrag(){
-
-    if (mounted == 0) {
-        printf("Error: Filesystem is not mounted.\n");
-        return TFS_ERR_NOT_MOUNTED;
-    }
-    
-    int numBlocks = disk_size / BLOCKSIZE;
-
-    for (int i = 1; i < numBlocks; i++) {
-        unsigned char block[BLOCKSIZE];
+    for (int i = 0; i < numBlocks; i++) {
 
         if (readBlock(mounted_disk, i, block) < 0) {
             printf("Error: Failed to read block.\n");
             return TFS_ERR_DISK_IO;
         }
 
-        int nextBlock = block[2];
         if (block[0] == FREE_BLOCK) {
-
-            for (int j = nextBlock; j < numBlocks; j++) {
-                unsigned char nextBuf[BLOCKSIZE];
-
-                if (readBlock(mounted_disk, j, nextBuf) < 0) {
-                    printf("Error: Failed to read block.\n");
-                    return TFS_ERR_DISK_IO;
-                }
-
-                if (nextBuf[0] != FREE_BLOCK) {
-                    if (writeBlock(mounted_disk, i, nextBuf) < 0) {
-                        printf("Error: Failed to write block.\n");
-                        return TFS_ERR_DISK_IO;
-                    }
-
-                    memset(nextBuf, 0, BLOCKSIZE);
-                    nextBuf[0] = FREE_BLOCK;
-                    nextBuf[1] = MAGIC_NUMBER;
-                    nextBuf[2] = block[2];
-
-                    if (writeBlock(mounted_disk, j, nextBuf) < 0) {
-                        printf("Error: Failed to write block.\n");
-                        return TFS_ERR_DISK_IO;
-                    }
-                    break;
-                }
-            }
+            printf("0 ");
+        } else {
+            printf("1 ");
         }
     }
+
+    printf("\n");
+
+    return 0;
+}
+
+int tfs_defrag(){
+
+    if (mounted == 0) {
+        printf("Error: Filesystem is not mounted.\n");
+        return TFS_ERR_NOT_MOUNTED;
+    }
+
+    int numBlocks = disk_size / BLOCKSIZE;
+
+    unsigned char blocks[256][BLOCKSIZE];
+    int blockMap[256];
+
+    // read all blocks into memory
+    for (int i = 0; i < numBlocks; i++) {
+        if (readBlock(mounted_disk, i, blocks[i]) < 0) {
+            printf("Error: Failed to read block.\n");
+            return TFS_ERR_DISK_IO;
+        }
+
+        blockMap[i] = 0;
+    }
+
+    // determine the new location of each occupied block
+    int nextBlock = 1;
+
+    for (int i = 1; i < numBlocks; i++) {
+        if (blocks[i][0] != FREE_BLOCK) {
+            blockMap[i] = nextBlock;
+            nextBlock++;
+        }
+    }
+
+    // update the inode pointer in the superblock
+    blocks[0][4] = blockMap[blocks[0][4]];
+
+    // update the free block pointer in the superblock
+    if (nextBlock < numBlocks) {
+        blocks[0][2] = nextBlock;
+    } else {
+        blocks[0][2] = 0;
+    }
+
+    // update pointers and write occupied blocks
+    for (int i = 1; i < numBlocks; i++) {
+
+        if (blocks[i][0] == FREE_BLOCK) {
+            continue;
+        }
+
+        // update the next inode or next extent pointer
+        blocks[i][2] = blockMap[blocks[i][2]];
+
+        // update the first extent pointer if this is an inode
+        if (blocks[i][0] == INODE) {
+            blocks[i][INODE_FIRST_EXTENT_BYTE] =
+                blockMap[blocks[i][INODE_FIRST_EXTENT_BYTE]];
+        }
+
+        if (writeBlock(mounted_disk, blockMap[i], blocks[i]) < 0) {
+            printf("Error: Failed to write block.\n");
+            return TFS_ERR_DISK_IO;
+        }
+    }
+
+    // initialize all remaining blocks as free blocks
+    for (int i = nextBlock; i < numBlocks; i++) {
+
+        unsigned char block[BLOCKSIZE];
+
+        memset(block, 0, BLOCKSIZE);
+
+        block[0] = FREE_BLOCK;
+        block[1] = MAGIC_NUMBER;
+
+        if (i < numBlocks - 1) {
+            block[2] = i + 1;
+        } else {
+            block[2] = 0;
+        }
+
+        if (writeBlock(mounted_disk, i, block) < 0) {
+            printf("Error: Failed to write free block.\n");
+            return TFS_ERR_DISK_IO;
+        }
+    }
+
+    // write the updated superblock
+    if (writeBlock(mounted_disk, 0, blocks[0]) < 0) {
+        printf("Error: Failed to write superblock.\n");
+        return TFS_ERR_DISK_IO;
+    }
+
+    // update inode references in the resource table
+    for (int i = 0; i < tableSize; i++) {
+        if (RT[i].inUse == 1) {
+            RT[i].inode = blockMap[RT[i].inode];
+        }
+    }
+
+    return 0;
 }
 
 
-void tfs_rename(fileDescriptor FD, char* newName) /* Renames a file. New name
-should be passed in. File has to be open. */
+int tfs_rename(fileDescriptor FD, char* newName){
 
-{
-    if (FD < 0 || FD >= tableSize || RT[FD].inUse == 0 || newName == NULL || mounted == 0) {
+    if (mounted == 0) {
+        return TFS_ERR_NOT_MOUNTED;
+    }
+
+    if (RT == NULL || FD < 0 || FD >= tableSize || RT[FD].inUse == 0 || newName == NULL) {
         printf("Error: Invalid parameters for tfs_rename.\n");
         return TFS_ERR_INVALID_PARAMS;
     }
 
     size_t newNameLen = strlen(newName);
+
     if (newNameLen == 0 || newNameLen > 10) {
         printf("Error: Invalid new name length.\n");
-        return TFS_ERR_INVALID_PARAMS;
+        return TFS_ERR_INVALID_NAME;
+    }
+
+    for (int i = 0; i < newNameLen; i++) {
+        if (!isalnum((unsigned char)newName[i])) {
+            return TFS_ERR_INVALID_NAME;
+        }
     }
 
     int inodeBlockNum = RT[FD].inode;
+
+    unsigned char superblock[BLOCKSIZE];
+
+    if (readBlock(mounted_disk, 0, superblock) < 0) {
+        return TFS_ERR_DISK_IO;
+    }
+
+    // check if another file already has the new name
+    int currentInode = superblock[4];
+
+    while (currentInode != 0) {
+        unsigned char block[BLOCKSIZE];
+
+        if (readBlock(mounted_disk, currentInode, block) < 0) {
+            return TFS_ERR_DISK_IO;
+        }
+
+        if (currentInode != inodeBlockNum &&
+            block[4] == newNameLen &&
+            memcmp(&block[5], newName, newNameLen) == 0) {
+            printf("Error: Filename already exists.\n");
+            return TFS_ERR_INVALID_NAME;
+        }
+
+        currentInode = block[2];
+    }
+
     unsigned char inodeBuf[BLOCKSIZE];
 
     if (readBlock(mounted_disk, inodeBlockNum, inodeBuf) < 0) {
@@ -677,7 +923,7 @@ should be passed in. File has to be open. */
         return TFS_ERR_DISK_IO;
     }
 
-    inodeBuf[4] = (unsigned char)newNameLen
+    inodeBuf[4] = (unsigned char)newNameLen;
     memset(&inodeBuf[5], 0, 10);
     memcpy(&inodeBuf[5], newName, newNameLen);
 
@@ -685,12 +931,11 @@ should be passed in. File has to be open. */
         printf("Error: Failed to write inode block.\n");
         return TFS_ERR_DISK_IO;
     }
+
+    return 0;
 }
 
-/* lists all the files and directories on the disk, print the
-list to stdout -- Note: if you don’t have hierarchical directories, this
-just reads the root directory aka “all files” */
-void tfs_readdir() {
+int tfs_readdir(void){
 
     if (mounted == 0) {
         printf("Error: Filesystem is not mounted.\n");
@@ -709,14 +954,19 @@ void tfs_readdir() {
 
         if (block[0] == INODE) {
             int nameLen = block[4];
+
+            if (nameLen < 1 || nameLen > 10) {
+                return TFS_ERR_INVALID_NAME;
+            }
+
             char name[11]; // 10 characters + null terminator
+
             memset(name, 0, sizeof(name));
             memcpy(name, &block[5], nameLen);
+
             printf("%s\n", name);
         }
     }
+
+    return 0;
 }
-
-
-
-
