@@ -45,7 +45,10 @@ int tfs_mkfs(char *filename, int nBytes)
 
 
     numBlocks = nBytes / BLOCKSIZE;
-    disk_size = numBlocks * BLOCKSIZE;
+
+    if (numBlocks > 256) {
+        return TFS_ERR_INVALID_ARG;
+    }
 
 
     // now we actually create the disk and store the file descriptor
@@ -659,7 +662,7 @@ int tfs_readByte(fileDescriptor FD, char *buffer){
     memcpy(&fileSize, &inodeBuf[INODE_SIZE_OFFSET], sizeof(int));
 
     if (FP < 0 || FP >= fileSize) {
-        return -1;
+        return TFS_ERR_EOF;
     }
 
     int currentExtent = inodeBuf[INODE_FIRST_EXTENT_BYTE];
